@@ -2,9 +2,17 @@ import { createServer as createHttpServer } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
-const LOGIN_PROMPT = "Введите логин:";
-const PASSWORD_PROMPT = "Введите пароль:";
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
+const LANGUAGE_KEYBOARD = {
+  inline_keyboard: [[
+    { text: "O‘zbekcha", callback_data: "language:uz" },
+    { text: "Русский", callback_data: "language:ru" },
+  ]],
+};
+const LANGUAGE_TEXTS = {
+  uz: "Interfeys tili: o‘zbekcha.",
+  ru: "Язык интерфейса: русский.",
+};
 
 function readConfig(env = process.env) {
   return {
@@ -15,8 +23,6 @@ function readConfig(env = process.env) {
         .map((chatId) => chatId.trim())
         .filter(Boolean),
     ),
-    adminLogin: env.TELEGRAM_ADMIN_LOGIN || "ekonom",
-    adminPassword: env.TELEGRAM_ADMIN_PASSWORD || "ekonom",
     webhookSecret: env.TELEGRAM_WEBHOOK_SECRET || "",
     webhookUrl: env.TELEGRAM_WEBHOOK_URL || "",
   };
@@ -48,57 +54,66 @@ function sendJson(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-async function telegramSendMessage(config, chatId, text, fetchImpl) {
+async function telegramRequest(config, method, body, fetchImpl) {
   const response = await fetchImpl(
-    `https://api.telegram.org/bot${config.token}/sendMessage`,
+    `https://api.telegram.org/bot${config.token}/${method}`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text,
-        reply_markup: { force_reply: true, selective: true },
-      }),
+      body: JSON.stringify(body),
     },
   );
   const result = await response.json();
   if (!response.ok || !result.ok) {
-    throw new Error("Telegram sendMessage request failed");
+    throw new Error(`Telegram ${method} request failed`);
   }
 }
 
 async function handleTelegramUpdate(update, config, fetchImpl) {
   const message = update?.message;
-  const chatId = String(message?.chat?.id || "");
-  const text = typeof message?.text === "string" ? message.text.trim() : "";
-  if (!chatId || !config.adminChatIds.has(chatId) || !text) return;
+  const callbackQuery = update?.callback_query;
+  const callbackMessage = callbackQuery?.message;
+  const chatId = String(message?.chat?.id || callbackMessage?.chat?.id || "");
+  if (!chatId || !config.adminChatIds.has(chatId)) return;
 
+  if (callbackQuery) {
+    const language = typeof callbackQuery.data === "string" && callbackQuery.data.startsWith("language:")
+      ? callbackQuery.data.slice("language:".length)
+      : "";
+    const text = LANGUAGE_TEXTS[language];
+    if (!text || !callbackMessage) return;
+
+    await telegramRequest(
+      config,
+      "answerCallbackQuery",
+      { callback_query_id: callbackQuery.id },
+      fetchImpl,
+    );
+    await telegramRequest(
+      config,
+      "editMessageText",
+      {
+        chat_id: chatId,
+        message_id: callbackMessage.message_id,
+        text,
+        reply_markup: LANGUAGE_KEYBOARD,
+      },
+      fetchImpl,
+    );
+    return;
+  }
+
+  const text = typeof message?.text === "string" ? message.text.trim() : "";
   const command = text.split(/\s+/, 1)[0].split("@", 1)[0];
   if (command === "/start") {
-    await telegramSendMessage(config, chatId, LOGIN_PROMPT, fetchImpl);
-    return;
-  }
-
-  const reply = message.reply_to_message;
-  if (!reply?.from?.is_bot) return;
-
-  if (reply.text === LOGIN_PROMPT) {
-    if (constantTimeEqual(text, config.adminLogin)) {
-      await telegramSendMessage(config, chatId, PASSWORD_PROMPT, fetchImpl);
-    } else {
-      await telegramSendMessage(config, chatId, "Неверный логин. Нажмите /start.", fetchImpl);
-    }
-    return;
-  }
-
-  if (reply.text === PASSWORD_PROMPT) {
-    const authorized = constantTimeEqual(text, config.adminPassword);
-    await telegramSendMessage(
+    await telegramRequest(
       config,
-      chatId,
-      authorized
-        ? "✅ Доступ администратора подтверждён. Уведомления о должниках приходят сюда с сайта."
-        : "Неверный пароль. Нажмите /start.",
+      "sendMessage",
+      {
+        chat_id: chatId,
+        text: "Выберите язык интерфейса:",
+        reply_markup: LANGUAGE_KEYBOARD,
+      },
       fetchImpl,
     );
   }
@@ -161,7 +176,7 @@ export async function registerWebhook({
       body: JSON.stringify({
         url: config.webhookUrl,
         secret_token: config.webhookSecret,
-        allowed_updates: ["message"],
+        allowed_updates: ["message", "callback_query"],
       }),
     },
   );
